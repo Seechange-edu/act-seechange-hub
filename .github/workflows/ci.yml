@@ -43,7 +43,7 @@ jobs:
             else
               raw_body=$(gh release view --repo "${{ github.repository }}" --json body -q .body)
             fi
-            payload=$(jq -er 'fromjson | objects' <<< "$raw_body")
+            payload=$(jq -e 'objects' <<< "$raw_body")
           else
             payload=$(jq -er '.release.body | fromjson | objects' "$GITHUB_EVENT_PATH")
           fi
