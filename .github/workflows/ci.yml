@@ -2,7 +2,7 @@
 # Triggered by a Release published on this public repository via Parse-Action-Tag (type: stringify)
 # from the private source repository Seechange-edu/seechange-hub.
 #
-# Secrets:   ACTION_TOKEN, REMOTE_SSH_KEY
+# Secrets:   ACTION_TOKEN, REMOTE_SSH_KEY, HUB_KEY, HUB_PASSWORD (first deploy only)
 # Variables: AWS_ROLE_ARN, AWS_REGION, AWS_ECR_REPOSITORY, REMOTE_USER
 name: Build and Deploy Image
 
@@ -247,15 +247,22 @@ jobs:
           ECR_TOKEN: ${{ steps.ecr-login-token.outputs.token }}
           IMAGE_URI: ${{ env.IMAGE_URI }}
           CONTAINER_NAME: ${{ env.NAME }}
+          ACTIVE: ${{ env.ACTIVE }}
           OUT_PORT: ${{ env.OUT_PORT }}
           PORT: ${{ env.PORT }}
+          HUB_KEY: ${{ secrets.HUB_KEY }}
+          HUB_PASSWORD: ${{ secrets.HUB_PASSWORD }}
         with:
           host: ${{ needs.deploy_target.outputs.mode == 'arm64-smoke' && needs.deploy_target.outputs.smoke_host || env.REMOTE_HOST }}
           username: ${{ vars.REMOTE_USER }}
           key: ${{ secrets.REMOTE_SSH_KEY }}
-          envs: TARGET_PLATFORM,ECR_REGISTRY,ECR_TOKEN,IMAGE_URI,CONTAINER_NAME,OUT_PORT,PORT
+          envs: TARGET_PLATFORM,ECR_REGISTRY,ECR_TOKEN,IMAGE_URI,CONTAINER_NAME,ACTIVE,OUT_PORT,PORT,HUB_KEY,HUB_PASSWORD
           script: |
             set -euo pipefail
+            if [ -z "${HUB_KEY:-}" ]; then
+              echo "Deployment aborted: HUB_KEY secret is not configured in act-seechange-hub." >&2
+              exit 1
+            fi
             printf '%s\n' "${ECR_TOKEN}" | docker login --username AWS --password-stdin "${ECR_REGISTRY}"
 
             host_platform=$(docker info --format '{{.OSType}}/{{.Architecture}}')
@@ -276,10 +283,48 @@ jobs:
               exit 1
             fi
 
+            # Provision persistent host storage under the deploy user's home (no sudo required)
+            # and grant container UID 1001 (nextjs) rwx access via POSIX ACL.
+            hub_dir="$HOME/seechange-hub/${ACTIVE}"
+            data_dir="$hub_dir/data"
+            mkdir -p "$data_dir"
+            chmod 700 "$HOME/seechange-hub" "$hub_dir" "$data_dir"
+            if ! command -v setfacl >/dev/null || ! command -v getfacl >/dev/null; then
+              echo "Deployment aborted: host ACL tools (setfacl/getfacl) are required to grant UID 1001 access." >&2
+              exit 1
+            fi
+            expected_acl=$(printf '%s\n' user::rwx user:1001:rwx group::--- mask::rwx other::---)
+            if [ "$(getfacl -cEn -- "$data_dir")" != "$expected_acl" ]; then
+              setfacl --set 'u::rwx,u:1001:rwx,g::---,m::rwx,o::---' -- "$data_dir"
+              setfacl -k -- "$data_dir"
+            fi
+
+            # Write only HUB_KEY into a mode-600 env file atomically; never persist HUB_PASSWORD on disk.
+            umask 077
+            tmp_env=$(mktemp "$hub_dir/.env.XXXXXX")
+            chmod 600 "$tmp_env"
+            printf 'HUB_KEY=%s\n' "$HUB_KEY" > "$tmp_env"
+            mv -f "$tmp_env" "$hub_dir/.env"
+
+            # Initialize encrypted hub.json once on first deploy; fail safely if hub.json is missing without HUB_PASSWORD.
+            if [ ! -f "$data_dir/hub.json" ]; then
+              if [ -z "${HUB_PASSWORD:-}" ]; then
+                echo "Deployment aborted: $data_dir/hub.json does not exist and HUB_PASSWORD secret is empty." >&2
+                exit 1
+              fi
+              echo "Initializing encrypted hub.json in $data_dir..."
+              docker run --rm --env-file "$hub_dir/.env" \
+                -e HUB_DATA_DIR=/data \
+                -e HUB_PASSWORD="$HUB_PASSWORD" \
+                --mount "type=bind,src=$data_dir,dst=/data" \
+                "${IMAGE_URI}" node setup.mjs
+            elif [ -n "${HUB_PASSWORD:-}" ]; then
+              echo "Notice: $data_dir/hub.json already exists; remove HUB_PASSWORD from act-seechange-hub Secrets once verified."
+            fi
+
             # Check the persistent dashboard and key before replacing the current container.
-            hub_dir=/opt/seechange-hub
             docker run --rm --env-file "$hub_dir/.env" -e HUB_DATA_DIR=/data \
-              --mount "type=bind,src=$hub_dir/data,dst=/data" \
+              --mount "type=bind,src=$data_dir,dst=/data" \
               "${IMAGE_URI}" node --input-type=module -e '
                 import { accessSync, constants } from "node:fs";
                 import { readStore } from "./lib/storage.mjs";
@@ -294,7 +339,7 @@ jobs:
             # Bind on all interfaces (0.0.0.0:${OUT_PORT}) so both direct IP and local Nginx can reach it.
             container_id=$(docker run -d \
               --env-file "$hub_dir/.env" -e HUB_DATA_DIR=/data \
-              --mount "type=bind,src=$hub_dir/data,dst=/data" \
+              --mount "type=bind,src=$data_dir,dst=/data" \
               --name "${CONTAINER_NAME}" \
               -p "${OUT_PORT}:${PORT}" \
               --restart unless-stopped \
